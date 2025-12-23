@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { askPuter } from './puter/agent';
 
 
 const App = () => {
@@ -13,6 +14,9 @@ const App = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const messagesEndRef = useRef(null);
   const [user, setUser] = useState(null);
+  const [puterReady, setPuterReady] = useState(false);
+
+  
 
 useEffect(() => {
   console.log("[auth] useEffect mount; url:", window.location.href);
@@ -39,6 +43,18 @@ useEffect(() => {
   }
 
   fetchAuthStatus();
+}, []);
+
+
+useEffect(() => {
+  const checkPuter = async () => {
+    if (!window.puter) return;
+
+    const isSignedIn = await window.puter.auth.isSignedIn();
+    setPuterReady(isSignedIn);
+  };
+
+  checkPuter();
 }, []);
 
 
@@ -92,24 +108,19 @@ const fetchAuthStatus = async () => {
   }, []);
 
 
-const callOrchestrator = async (query, token) => {
-  const response = await fetch("/api/ask", {
-  method: "POST",
-  credentials: "include",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ query })
-});
+const loginToPuter = async () => {
+  if (!window.puter) return;
 
-  const data = await response.json();
-
-  if (!response.ok) {
-    // Return the error message from the backend
-    return data.message || data.error || "Failed to get response from orchestrator";
+  try {
+    await window.puter.auth.signIn({ popup: true });
+    const isSignedIn = await window.puter.auth.isSignedIn();
+    setPuterReady(isSignedIn);
+  } catch (err) {
+    await window.puter.auth.signIn({
+    redirect: window.location.href
+  });
   }
-
-  return data.reply || "No response";
 };
-
 
 
   // Enhanced mock data for MCP servers
@@ -122,8 +133,7 @@ const callOrchestrator = async (query, token) => {
       icon: '🗄️',
       tools: [
         { name: 'create-repo', description: 'Get current weather for location' },
-        { name: 'pull', description: 'Get 5-day weather forecast' },
-        { name: 'list-repo', description: 'Search for locations' }
+         { name: 'list-repo', description: 'Search for locations' }
       ]
     },
     {
@@ -165,45 +175,142 @@ const callOrchestrator = async (query, token) => {
     setInputValue(e.target.value);
   };
 
+  const renderMessageContent = (content) => {
+  // Case 1: Plain string
+  if (typeof content === "string") {
+    return (
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+        {content}
+      </ReactMarkdown>
+    );
+  }
+
+  // Case 2: Array handling (Gemini/Puter structured content)
+  if (Array.isArray(content)) {
+    const text = content
+      .filter(part => part && part.type === "text")
+      .map(part => part.text || "")
+      .join("\n");
+
+    return (
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+        {text || "No text content"}
+      </ReactMarkdown>
+    );
+  }
+
+  // Case 3: Fallback for objects (The error likely hits here if data is null/undefined)
+  return (
+    <pre className="whitespace-pre-wrap text-sm bg-gray-900 p-2 rounded">
+      {content ? JSON.stringify(content, null, 2) : "Empty response"}
+    </pre>
+  );
+};
   const handleSubmit = async (e) => {
   e.preventDefault();
+
+  if (!user) {
+    setMessages(prev => [...prev, {
+      id: Date.now(),
+      type: "system",
+      content: "Please login with GitHub to continue.",
+      timestamp: new Date()
+    }]);
+    return;
+  }
+
+  if (!puterReady) {
+    setMessages(prev => [...prev, {
+      id: Date.now(),
+      type: "system",
+      content: "Please login to AI (Puter) to continue.",
+      timestamp: new Date()
+    }]);
+    return;
+  }
+  
   if (!inputValue.trim()) return;
+
+  const currentInput = inputValue;
 
   const userMessage = {
     id: Date.now(),
     type: 'user',
-    content: inputValue,
+    content: currentInput,
     timestamp: new Date()
   };
 
   setMessages(prev => [...prev, userMessage]);
-  setInputValue('');
+
+  let chatHistory = messages.map(m => ({
+    role: m.type === "user" ? "user" : "assistant",
+    content:
+      typeof m.content === "string"
+        ? m.content
+        : JSON.stringify(m.content)
+  }));
+
   setIsProcessing(true);
+  setInputValue('');
 
   try {
-    const response = await callOrchestrator(inputValue);
+    let aiResponse = await askPuter(currentInput, chatHistory,"router");
 
-    const aiMessage = {
-      id: Date.now() + 1,
-      type: response.toLowerCase().includes("not logged in") ? 'error' : 'assistant',
-      content: response,
-      timestamp: new Date()
-    };
+    let parsed = null;
+    try { parsed = JSON.parse(aiResponse); } catch {}
 
-    setMessages(prev => [...prev, aiMessage]);
-  } catch (error) {
-    const errorMessage = {
-      id: Date.now() + 1,
-      type: 'error',
-      content: 'Sorry, there was an error processing your request.',
+    if (parsed?.action) {
+      const backendRes = await fetch("http://localhost:4000/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parsed),
+        credentials: "include"
+      });
+
+      const toolResult = await backendRes.json();
+
+      const toolOutputStr = `
+IMPORTANT:
+You are now in RESPONSE MODE.
+DO NOT return JSON.
+DO NOT return structured data.
+DO NOT repeat the tool output.
+
+User request:
+"${currentInput}"
+
+Tool executed:
+${parsed.action}
+
+Tool result:
+${JSON.stringify(toolResult)}
+
+Respond to the user in a clear, helpful, conversational way.
+- Be specific to the user's request
+- Do NOT expose raw JSON unless asked
+- Summarize important details
+`;
+
+
+      chatHistory.push({ role: "user", content: currentInput });
+      chatHistory.push({ role: "assistant", content: aiResponse });
+
+      aiResponse = await askPuter(toolOutputStr, chatHistory,"responder");
+    }
+
+    setMessages(prev => [...prev, {
+      id: Date.now(),
+      type: "assistant",
+      content: aiResponse,
       timestamp: new Date()
-    };
-    setMessages(prev => [...prev, errorMessage]);
+    }]);
+
+  } catch (err) {
+    console.error("HANDLE SUBMIT ERROR:", err);
   } finally {
     setIsProcessing(false);
   }
 };
-
 
   const handleServerClick = (server) => {
     setSelectedServer(server);
@@ -268,7 +375,7 @@ const callOrchestrator = async (query, token) => {
         
         <div className="flex-1 overflow-y-auto p-4">
           <div className="space-y-3">
-            {mcServers.map(server => (
+            {mcServers?.map(server => (
               <div
                 key={server.id}
                 className={`p-4 rounded-xl cursor-pointer transition-all duration-200 border-2 ${
@@ -345,46 +452,76 @@ const callOrchestrator = async (query, token) => {
                 MCP Orchestrator
               </h2>
                {/* AUTH AREA */}
-              <div className="flex items-center space-x-3">
-                {user ? (
-                  <>
-                    <div className="flex items-center space-x-2">
-                      {user.avatar_url && (
-                        <img
-                          src={user.avatar_url}
-                          alt="avatar"
-                          className="w-8 h-8 rounded-full"
-                        />
-                      )}
+              {/* AUTH AREA */}
+<div className="flex items-center space-x-4">
 
-                      <div className="text-sm text-right">
-                        <div className="font-medium">Logged in as</div>
-                        <div className="truncate max-w-[10rem]">{user.login || user.name}</div>
-                      </div>
-                    </div>
+  {/* ───────── GitHub Auth ───────── */}
+  {user ? (
+    <>
+      <div className="flex items-center space-x-2">
+        {user.avatar_url && (
+          <img
+            src={user.avatar_url}
+            alt="avatar"
+            className="w-8 h-8 rounded-full"
+          />
+        )}
+        <div className="text-sm text-right">
+          <div className="font-medium">GitHub</div>
+          <div className="truncate max-w-[10rem]">
+            {user.login || user.name}
+          </div>
+        </div>
+      </div>
 
-                    <button
-                      onClick={async () => {
-                        await fetch("http://localhost:4000/auth/logout", { method: "POST", credentials: "include" });
-                        await fetchAuthStatus();
-                      }}
-                      className="bg-red-600 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-red-700 transition"
-                    >
-                      Logout
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => {
-                      window.location.href = `https://github.com/login/oauth/authorize?client_id=${GITHUB_CLIENT_ID}&scope=repo,user`;
-                    }}
-                    className="bg-orange-500 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-orange-600 transition"
-                  >
-                    Login with GitHub
-                  </button>
-                )}
-  </div>
-  {/* end AUTH AREA */}
+      <button
+        onClick={async () => {
+          await fetch("http://localhost:4000/auth/logout", {
+            method: "POST",
+            credentials: "include",
+          });
+          await fetchAuthStatus();
+        }}
+        className="bg-red-600 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-red-700 transition"
+      >
+        Logout GitHub
+      </button>
+    </>
+  ) : (
+    <button
+      onClick={() => {
+        window.location.href =
+          `https://github.com/login/oauth/authorize?client_id=${GITHUB_CLIENT_ID}&scope=repo,user`;
+      }}
+      className="bg-orange-500 text-white px-3 py-2 rounded-lg text-sm font-medium hover:bg-orange-600 transition"
+    >
+      Login GitHub
+    </button>
+  )}
+
+  {/* ───────── AI Status (Puter) ───────── */}
+  {puterReady ? (
+    <div className="flex items-center space-x-2 text-sm text-purple-300">
+      <span className="w-2 h-2 rounded-full bg-green-400"></span>
+      <span>AI Ready</span>
+    </div>
+  ) : (
+    <div className="flex items-center space-x-2 text-sm text-yellow-300">
+  <span className="w-2 h-2 rounded-full bg-yellow-400"></span>
+  <button
+    onClick={loginToPuter}
+    className="underline hover:text-yellow-200 transition"
+  >
+    Login AI
+  </button>
+</div>
+
+  )}
+
+</div>
+{/* end AUTH AREA */}
+
+
 </div>
           </div>
           
@@ -393,9 +530,7 @@ const callOrchestrator = async (query, token) => {
               {messages.map((message) => (
                 <div key={message.id} className="flex flex-col mb-2">
                   <div className={getMessageStyles(message.type)}>
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {message.content}
-                    </ReactMarkdown>
+                    {renderMessageContent(message.content)}
                   </div>
                   <div
                     className={`text-xs text-gray-500 mt-1 ${
@@ -428,20 +563,24 @@ const callOrchestrator = async (query, token) => {
           <form onSubmit={handleSubmit} className="max-w-4xl mx-auto">
             <div className="flex space-x-4 items-center">
               <input
-                type="text"
-                value={inputValue}
-                onChange={handleInputChange}
-                placeholder={
-                  selectedServer 
-                    ? `Ask something or use tools from ${selectedServer.name}...` 
-                    : "Select a server and ask me anything..."
+                  type="text"
+                  value={inputValue}
+                  onChange={handleInputChange}
+                  disabled={isProcessing || !user || !puterReady}
+                  placeholder={
+                  !user
+                    ? "Login with GitHub to start..."
+                    : !puterReady
+                      ? "Login to AI (Puter) to continue..."
+                      : "Ask me anything about your repos..."
                 }
-                className="flex-1 bg-gray-800 border-2 border-gray-700 rounded-2xl px-6 py-4 text-white placeholder-gray-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all duration-200"
-                disabled={isProcessing}
-              />
+
+
+                  className="flex-1 bg-gray-800 border-2 border-gray-700 rounded-2xl px-6 py-4 text-white placeholder-gray-400 focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-all duration-200"
+                />
               <button
                 type="submit"
-                disabled={isProcessing || !inputValue.trim()}
+                disabled={isProcessing || !inputValue.trim() || !user || !puterReady}
                 className="bg-blue-600 text-white rounded-2xl p-4 hover:bg-blue-700 disabled:bg-gray-600 disabled:cursor-not-allowed transition-all duration-200 hover:scale-105 disabled:hover:scale-100 w-14 h-14 flex items-center justify-center"
               >
                 {isProcessing ? '⏳' : '➤'}
